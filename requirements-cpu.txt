@@ -1,0 +1,15 @@
+# Standalone training / synthesis CLI on Apple Silicon, Python 3.11
+torch==2.8.0
+torchaudio==2.8.0
+transformers==4.56.2
+peft==0.17.1
+accelerate>=1.0,<2
+safetensors>=0.5
+av>=12.0
+einops>=0.7
+PyYAML>=6
+sentencepiece>=0.1.99
+soundfile>=0.12
+scipy
+pillow
+resemble-perth @ git+https://github.com/resemble-ai/Perth.git@ff1c8ac55a976971245cdd53c18d6131ca00d993

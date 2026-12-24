@@ -34,7 +34,7 @@ import sys
 from pathlib import Path
 
 import torch
-import torchaudio
+import soundfile as sf
 
 REPO_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ltx2"))
@@ -54,6 +54,7 @@ def parse_args():
                    help="Base directory for audio files (if paths in index are relative)")
     p.add_argument("--output-dir", required=True, help="Output directory for preprocessed data")
     p.add_argument("--checkpoint", default=os.path.join(MODEL_DIR, "ltx-2.3-22b-distilled.safetensors"))
+    p.add_argument("--no-bnb-4bit", action="store_true", help="Use an unquantized Gemma checkpoint")
     p.add_argument("--gemma-root", default=GEMMA_DIR)
     p.add_argument("--max-samples", type=int, default=0, help="Max samples to process (0=all)")
     p.add_argument("--max-duration", type=float, default=20.0, help="Max audio duration in seconds")
@@ -96,6 +97,7 @@ def parse_gemini_synthetic(index_path: str, audio_dir: str | None) -> list[dict]
 
             samples.append({
                 "id": file_id,
+                "speaker": parts[1],
                 "audio_path": audio_path,
                 "text": text,
                 "duration": duration,
@@ -128,6 +130,7 @@ def parse_libriheavy(index_path: str, audio_dir: str | None) -> list[dict]:
 
             samples.append({
                 "id": file_id,
+                "speaker": parts[1],
                 "audio_path": audio_path,
                 "text": text,
                 "duration": duration,
@@ -143,17 +146,19 @@ def parse_manifest(index_path: str, audio_dir: str | None) -> list[dict]:
             entry = json.loads(line.strip())
             audio_path = entry.get("audio_filepath", entry.get("audio_path", ""))
             text = entry.get("text", entry.get("transcript", ""))
-            duration = entry.get("duration", 0.0)
+            duration = entry.get("duration")
 
             if audio_dir and not os.path.isabs(audio_path):
                 audio_path = os.path.join(audio_dir, audio_path)
 
-            if os.path.exists(audio_path) and text:
+            if os.path.isfile(audio_path) and text:
+                duration = float(duration or sf.info(audio_path).duration)
                 samples.append({
                     "id": Path(audio_path).stem,
                     "audio_path": audio_path,
                     "text": text,
                     "duration": duration,
+                    "speaker": entry.get("speaker", "default"),
                 })
     return samples
 
@@ -174,7 +179,7 @@ def parse_tsv(index_path: str, audio_dir: str | None) -> list[dict]:
                     "id": Path(audio_path).stem,
                     "audio_path": audio_path,
                     "text": text,
-                    "duration": 0.0,
+                    "duration": sf.info(audio_path).duration,
                 })
     return samples
 
@@ -187,6 +192,19 @@ PARSERS = {
 }
 
 
+def write_speaker_index(samples, path):
+    """Match train.build_speaker_map using the filtered, unsharded row IDs."""
+    lines = []
+    for sample in samples:
+        speaker = str(sample.get("speaker", "default")).strip()
+        if not speaker or any(c in speaker for c in "~\r\n"):
+            raise ValueError("Invalid speaker identifier")
+        lines.append(f"{sample['global_idx']}~{speaker}~en~0~0~{sample['duration']}~_~_\n")
+    if not lines:
+        raise ValueError("No samples left after duration filtering")
+    path.write_text("".join(lines))
+
+
 @torch.inference_mode()
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -194,9 +212,8 @@ def main():
 
     from ltx_core.model.audio_vae import encode_audio as vae_encode_audio
     from ltx_core.types import Audio
-    from ltx_pipelines.utils.blocks import AudioConditioner
+    from ltx_pipelines.utils.blocks import AudioConditioner, PromptEncoder
     from ltx_pipelines.utils.media_io import decode_audio_from_file
-    from ltx_trainer.model_loader import load_text_encoder, load_embeddings_processor
 
     if args.gpu is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
@@ -227,6 +244,9 @@ def main():
     for i, s in enumerate(samples):
         s["global_idx"] = i
 
+    if args.shard == 0:
+        write_speaker_index(samples, out / "index.txt")
+
     # Shard the data for parallel processing
     if args.num_shards > 1:
         total = len(samples)
@@ -237,46 +257,39 @@ def main():
     # The trainer runs Block 3 (embeddings processor/connectors) during training,
     # so we only precompute Blocks 1+2 here (Gemma LLM + feature extractor).
     logging.info("Loading text encoder (Gemma + feature extractor)...")
-    text_encoder = load_text_encoder(args.gemma_root, device=device, dtype=dtype)
-
-    # Load feature extractor on CPU first to save GPU memory, then move to device
-    logging.info("Loading feature extractor (on CPU first to save GPU memory)...")
-    emb_proc = load_embeddings_processor(args.checkpoint, device="cpu", dtype=dtype)
-    text_encoder.feature_extractor = emb_proc.feature_extractor.to(device)
-    del emb_proc
-    torch.cuda.empty_cache()
+    encoder = PromptEncoder(
+        checkpoint_path=args.checkpoint, gemma_root=args.gemma_root, device=device,
+        dtype=dtype, warm=True, audio_only=True, use_bnb_4bit=not args.no_bnb_4bit,
+    )
 
     logging.info("Encoding text prompts (Blocks 1+2: Gemma + feature extractor)...")
-    for i, sample in enumerate(samples):
-        gidx = sample["global_idx"]
-        cond_path = out / "conditions" / f"sample_{gidx:06d}.pt"
-        if args.skip_existing and cond_path.exists():
-            continue
-
-        text = sample["text"]
-        # Run Blocks 1+2: Gemma LLM → feature extractor
-        hidden_states, attention_mask = text_encoder.encode(text)
-        video_feats, audio_feats = text_encoder.feature_extractor(
-            hidden_states, attention_mask, "left"
-        )
-
-        torch.save({
-            "video_prompt_embeds": video_feats.squeeze(0).cpu(),
-            "audio_prompt_embeds": audio_feats.squeeze(0).cpu() if audio_feats is not None else video_feats.squeeze(0).cpu(),
-            "prompt_attention_mask": attention_mask.squeeze(0).bool().cpu(),
-        }, cond_path)
-
+    pending = []
+    for sample in samples:
+        path = out / "conditions" / f"sample_{sample['global_idx']:06d}.pt"
+        if not (args.skip_existing and path.exists()):
+            pending.append((path, sample["text"]))
+    batch_size = 4 if device.type == "cpu" else 1
+    for i in range(0, len(pending), batch_size):
+        batch = pending[i:i + batch_size]
+        features = encoder.audio_training_features([text for _, text in batch])
+        for (path, _), (audio_feats, attention_mask) in zip(batch, features, strict=True):
+            torch.save({
+                "audio_prompt_embeds": audio_feats.squeeze(0).cpu(),
+                "prompt_attention_mask": attention_mask.squeeze(0).bool().cpu(),
+            }, path)
         if i % 100 == 0:
-            logging.info(f"  Text encoding: {i}/{len(samples)}")
+            logging.info(f"  Text encoding: {i}/{len(pending)}")
 
-    del text_encoder
+    del encoder
+    import gc
+    gc.collect()
     torch.cuda.empty_cache()
 
     # ── Step 2: Encode audio with Audio VAE ──
     ckpt_for_vae = args.audio_only_ckpt or args.checkpoint
     logging.info(f"Loading audio VAE from {ckpt_for_vae}...")
 
-    ac = AudioConditioner(checkpoint_path=ckpt_for_vae, dtype=dtype, device=device)
+    ac = AudioConditioner(checkpoint_path=ckpt_for_vae, dtype=dtype if device.type=="cuda" else torch.float32, device=device, warm=True)
 
     logging.info("Encoding audio samples...")
     for idx, sample in enumerate(samples):

@@ -334,7 +334,7 @@ class PromptEncoder:
         self._use_bnb_4bit = use_bnb_4bit
         self._audio_only = audio_only
 
-        module_ops = module_ops_from_gemma_root(gemma_root)
+        module_ops = () if use_bnb_4bit else module_ops_from_gemma_root(gemma_root)
         model_folder = find_matching_file(gemma_root, "model*.safetensors").parent
         weight_paths = [str(p) for p in model_folder.rglob("*.safetensors")]
 
@@ -357,7 +357,10 @@ class PromptEncoder:
         self._warm_text_encoder = None
         self._warm_embeddings_processor = None
         if warm:
-            if use_bnb_4bit:
+            if device.type == "cpu" and use_bnb_4bit:
+                from ltx_core.text_encoders.gemma.cpu_4bit import CPUEncoder
+                self._warm_text_encoder = CPUEncoder(gemma_root, dtype)
+            elif use_bnb_4bit:
                 self._warm_text_encoder = self._load_bnb_4bit_encoder(gemma_root)
             else:
                 self._warm_text_encoder = self._text_encoder_builder.build(
@@ -433,6 +436,25 @@ class PromptEncoder:
                 torch.cuda.empty_cache()
                 import gc; gc.collect()
                 _log.info(f"Audio-only mode: freed video components, saved {freed/1e9:.1f}GB VRAM")
+
+    def audio_training_features(self, prompts: list[str]):
+        """Yield pre-connector features with the same padding as synthesis."""
+        if not self._warm:
+            raise ValueError("Training features require a warm prompt encoder")
+        encoder = self._warm_text_encoder
+        raw = (encoder.encode_many(prompts) if hasattr(encoder, "encode_many")
+               else (encoder.encode(text) for text in prompts))
+        for hidden, mask in raw:
+            _, features = self._warm_embeddings_processor.feature_extractor(hidden, mask, "left")
+            if features is None or not torch.isfinite(features).all():
+                raise ValueError("Missing or non-finite audio features")
+            # The compact CPU encoder omits left padding while projecting Gemma.
+            # Restore it before the connector replaces padding with learned registers.
+            left = 1024 - mask.shape[1]
+            if left > 0:
+                features = torch.nn.functional.pad(features, (0, 0, left, 0))
+                mask = torch.nn.functional.pad(mask, (left, 0))
+            yield features, mask
 
     def _load_bnb_4bit_encoder(self, gemma_root: str):
         """Load Gemma with bitsandbytes 4-bit quantization for reduced VRAM.
@@ -518,6 +540,16 @@ class PromptEncoder:
         if self._warm and self._warm_text_encoder is not None:
             # Warm path: reuse cached models, no load/free overhead
             text_encoder = self._warm_text_encoder
+            if self._audio_only and hasattr(text_encoder, "encode_many"):
+                from ltx_core.text_encoders.gemma.embeddings_processor import convert_to_additive_mask
+                results = []
+                for features, mask in self.audio_training_features(prompts):
+                    additive = convert_to_additive_mask(mask, features.dtype)
+                    video, audio, binary = self._warm_embeddings_processor.create_embeddings(
+                        None, features, additive
+                    )
+                    results.append(EmbeddingsProcessorOutput(video, audio, binary))
+                return results
             raw_outputs = [text_encoder.encode(p) for p in prompts]
             embeddings_processor = self._warm_embeddings_processor
             return [embeddings_processor.process_hidden_states(hs, mask) for hs, mask in raw_outputs]

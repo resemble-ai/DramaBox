@@ -163,19 +163,24 @@ class IDLoRADataset(Dataset):
 
     def _load_sample(self, data_dir, idx):
         base = Path(data_dir)
-        audio = torch.load(base / "audio_latents" / f"sample_{idx:06d}.pt", weights_only=False)
+        audio = torch.load(base / "audio_latents" / f"sample_{idx:06d}.pt", weights_only=True, map_location="cpu")
         # Prefer prefix-stripped text embeddings if they exist (re-encoded with
         # just the quoted dialogue, dropping the "A woman says, " / "A man
         # speaks with X accent, " scene-description prefix).
         stripped = base / "conditions_stripped" / f"sample_{idx:06d}.pt"
         cond_path = stripped if stripped.exists() else base / "conditions" / f"sample_{idx:06d}.pt"
-        cond = torch.load(cond_path, weights_only=False)
+        cond = torch.load(cond_path, weights_only=True, map_location="cpu")
         if isinstance(audio, dict):
-            audio = audio.get("audio_latent", audio.get("latent", list(audio.values())[0]))
+            audio = audio.get("latents", audio.get("audio_latent", audio.get("latent")))
+        if not isinstance(audio, torch.Tensor) or not torch.isfinite(audio).all():
+            raise ValueError(f"Invalid audio latent for sample {idx} in {base}")
         if audio.dim() == 2:
             audio = audio.unsqueeze(0)
         audio_feats = cond.get("audio_prompt_embeds", cond.get("prompt_embeds"))
         attn_mask = cond.get("prompt_attention_mask")
+        if (audio_feats is None or attn_mask is None or not attn_mask.any()
+                or audio_feats.shape[0] != attn_mask.numel() or not torch.isfinite(audio_feats).all()):
+            raise ValueError(f"Invalid prompt features in {cond_path}")
         # The audio_connector has num_learnable_registers=128 and asserts the
         # input sequence length is divisible by 128. Our new preprocessing
         # saved trimmed conditions (dropping left-padding to save disk), which
@@ -210,7 +215,7 @@ class IDLoRADataset(Dataset):
             ref_latent = torch.zeros(C, 0, F_dim, dtype=tgt_latent.dtype)
         else:
             entries = self.speaker_map[speaker]
-            ref_entry = random.choice([e for e in entries if e[1] != tgt_idx])
+            ref_entry = random.choice([e for e in entries if e != (data_dir, tgt_idx)])
             ref_latent, _, _ = self._load_sample(*ref_entry)
 
         return {
@@ -266,16 +271,22 @@ def build_audio_only_model(checkpoint_path, device, dtype):
 
     builder = Builder(model_path=checkpoint_path, model_class_configurator=Cfg,
                       model_sd_ops=sd_ops, registry=DummyRegistry())
-    return builder.build(device=device, dtype=dtype)
+    from adapter import cpu_projections
+    return cpu_projections(builder.build(device=device, dtype=dtype))
 
 
 def load_audio_connector(checkpoint_path, device, dtype):
-    # ltx-trainer already on path via ltx2/
-    from ltx_trainer.model_loader import load_embeddings_processor
-    emb_proc = load_embeddings_processor(checkpoint_path, device=device, dtype=dtype)
+    from ltx_core.loader.single_gpu_model_builder import SingleGPUModelBuilder
+    from ltx_core.text_encoders.gemma import EMBEDDINGS_PROCESSOR_KEY_OPS, EmbeddingsProcessorConfigurator
+    emb_proc = SingleGPUModelBuilder(
+        model_path=str(checkpoint_path),
+        model_class_configurator=EmbeddingsProcessorConfigurator,
+        model_sd_ops=EMBEDDINGS_PROCESSOR_KEY_OPS,
+    ).build(device=device, dtype=dtype)
     connector = emb_proc.audio_connector
     del emb_proc
-    return connector
+    from adapter import cpu_projections
+    return cpu_projections(connector)
 
 
 def apply_lora(model, rank, alpha, dropout=0.0):
@@ -329,7 +340,7 @@ def _unwrap_model_safe(model):
     return model
 
 
-def run_validation(lora_path, val_config_path, output_dir, step, lora_rank=128):
+def run_validation(lora_path, args, step):
     """Call validate.py in a subprocess. It loads TTSServer (the same stack
     the warm server / Gradio app uses), attaches our LoRA, then iterates every
     entry in val_config with the same inference settings the user tests with.
@@ -339,15 +350,20 @@ def run_validation(lora_path, val_config_path, output_dir, step, lora_rank=128):
     occupies the rest. Override via TRAIN_VAL_GPU env var.
     """
     import subprocess
-    val_dir = os.path.join(output_dir, "validation", f"step_{step:05d}")
+    val_dir = os.path.join(args.output_dir, "validation", f"step_{step:05d}")
     os.makedirs(val_dir, exist_ok=True)
     script = os.path.join(os.path.dirname(__file__), "validate.py")
     cmd = [
         sys.executable, script,
-        "--val-config", val_config_path,
+        "--val-config", args.val_config,
         "--output-dir", val_dir,
         "--lora", lora_path,
-        "--lora-rank", str(lora_rank),
+        "--lora-rank", str(args.lora_rank),
+        "--lora-alpha", str(args.lora_alpha),
+        "--checkpoint", args.checkpoint,
+        "--full-checkpoint", args.full_checkpoint,
+        "--gemma-root", args.gemma_root,
+        *(["--no-bnb-4bit"] if args.no_bnb_4bit else []),
         # Use raw estimator output (no +10% buffer) so we can hear
         # whether the model needs more/less duration at current quality.
         "--duration-multiplier", "1.0",
@@ -364,9 +380,9 @@ def run_validation(lora_path, val_config_path, output_dir, step, lora_rank=128):
         if result.returncode == 0:
             logging.info(f"  Validation step {step}: OK → {val_dir}")
         else:
-            logging.warning(f"  Validation step {step} FAILED (see {log_path})")
+            raise RuntimeError(f"Validation step {step} failed (see {log_path})")
     except subprocess.TimeoutExpired:
-        logging.warning(f"  Validation step {step} TIMEOUT (>30min)")
+        raise TimeoutError(f"Validation step {step} timed out")
 
 
 # ─── Args ───
@@ -399,6 +415,8 @@ def parse_args():
                    nargs="+", default=_yaml("speaker_index", None))
     p.add_argument("--output-dir", default=_yaml("output_dir", os.path.join(MODEL_DIR, "tts_iclora_v1")))
     p.add_argument("--checkpoint", default=_yaml("checkpoint", os.path.join(MODEL_DIR, "dramabox-dit-v1.safetensors")))
+    p.add_argument("--gemma-root", default=_yaml("gemma_root", os.environ.get("GEMMA_DIR", os.path.expanduser("~/.cache/dramabox/gemma-3-12b-it-bnb-4bit"))))
+    p.add_argument("--no-bnb-4bit", action="store_true")
     p.add_argument("--full-checkpoint", default=_yaml("full_checkpoint", os.path.join(MODEL_DIR, "dramabox-audio-components.safetensors")))
     p.add_argument("--base-model", choices=["distilled", "dev"], default=_yaml("base_model", "dev"),
                    help="Base model type: distilled uses DistilledTimestepSampler, dev uses ShiftedLogitNormal")
@@ -434,13 +452,42 @@ def parse_args():
 
 # ─── Main ───
 
+def learning_rate_schedule(optimizer, args):
+    """Skip zero-length phases so short runs never advance past the base LR."""
+    from torch.optim.lr_scheduler import LambdaLR
+
+    warmup = min(max(args.warmup_steps, 0), args.steps)
+    remaining = args.steps - warmup
+    hold = remaining // 5 if args.lr_scheduler == "cosine" else 0
+    floor = min(1.0, 1e-6 / args.lr)
+
+    def factor(step):
+        if step < warmup:
+            return 0.01 + 0.99 * step / warmup
+        phase = min(1.0, max(0.0, (step - warmup - hold) / max(1, remaining - hold)))
+        if args.lr_scheduler == "cosine":
+            return floor + (1 - floor) * (1 + math.cos(math.pi * phase)) / 2
+        if args.lr_scheduler == "linear":
+            return 1 - 0.99 * phase
+        return 1.0
+
+    return LambdaLR(optimizer, factor)
+
+
 def main():
     from accelerate import Accelerator
     from accelerate.utils import set_seed
 
     args = parse_args()
 
+    if args.steps < 1 or args.grad_accum < 1 or args.batch_size < 1:
+        raise ValueError("Training steps, grad accumulation and batch size must be positive")
+    if args.lora_rank < 1 or args.lora_alpha < 1 or args.lr <= 0:
+        raise ValueError("Rank, alpha and learning rate must be positive")
+    if len(args.data_dir) != len(args.speaker_index):
+        raise ValueError("Provide one speaker index per data directory")
     accelerator = Accelerator(
+        cpu=not torch.cuda.is_available(),
         gradient_accumulation_steps=args.grad_accum,
         mixed_precision="bf16",
     )
@@ -486,6 +533,10 @@ def main():
         logging.info(f"Speaker map: {len(speaker_map)} speakers, "
                      f"{sum(len(v) for v in speaker_map.values())} samples")
 
+    dataset = IDLoRADataset(speaker_map)
+    if len(dataset) < args.batch_size:
+        raise ValueError("Need a full batch of encoded samples with at least two clips per speaker")
+
     # Load model
     if is_main:
         logging.info("Loading audio-only model...")
@@ -504,16 +555,8 @@ def main():
 
     # Resume from checkpoint
     if args.resume_lora:
-        from safetensors.torch import load_file as st_load
-        if is_main:
-            logging.info(f"Resuming from: {args.resume_lora}")
-        lora_sd = st_load(args.resume_lora)
-        mapped = {}
-        for k, v in lora_sd.items():
-            nk = k.replace(".lora_A.weight", ".lora_A.default.weight").replace(
-                ".lora_B.weight", ".lora_B.default.weight")
-            mapped[nk] = v
-        model.load_state_dict(mapped, strict=False)
+        from adapter import restore_adapter
+        restore_adapter(model, args.resume_lora)
 
     # Determine step offset for save filenames. Without this, resuming a run
     # restarts step numbering at 0 and would overwrite earlier phase-1
@@ -533,7 +576,6 @@ def main():
     model.base_model.model.set_gradient_checkpointing(True)
 
     # Dataset & DataLoader
-    dataset = IDLoRADataset(speaker_map)
     if is_main:
         logging.info(f"Dataset: {len(dataset)} samples, {len(dataset.speaker_map)} speakers")
 
@@ -563,8 +605,9 @@ def main():
                 ref = torch.cat([ref, pad], dim=1)
             ref_list.append(ref)
 
-            feat_list.append(b["audio_features"])
-            mask_list.append(b["attention_mask"])
+            left = max(row["audio_features"].shape[0] for row in batch) - b["audio_features"].shape[0]
+            feat_list.append(F.pad(b["audio_features"], (0, 0, left, 0)))
+            mask_list.append(F.pad(b["attention_mask"], (left, 0)))
 
         return {
             "tgt_latent": torch.stack(tgt_list),
@@ -575,8 +618,8 @@ def main():
             "ref_lengths": torch.tensor(ref_lengths),
         }
 
-    dataloader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, num_workers=2,
-                            pin_memory=True, drop_last=True, collate_fn=collate_fn)
+    dataloader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, num_workers=2 if device.type == "cuda" else 0,
+                            pin_memory=device.type == "cuda", drop_last=True, collate_fn=collate_fn)
 
     # Optimizer & Scheduler
     optimizer = torch.optim.AdamW(
@@ -584,26 +627,7 @@ def main():
         lr=args.lr, betas=(0.9, 0.999), weight_decay=0.01,
     )
 
-    from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR, ConstantLR
-    warmup = LinearLR(optimizer, start_factor=0.01, end_factor=1.0, total_iters=args.warmup_steps)
-    remaining = args.steps - args.warmup_steps
-    if args.lr_scheduler == "cosine":
-        # Warmup -> constant hold (20% of remaining) -> cosine decay
-        hold_steps = max(remaining // 5, 0)
-        decay_steps = max(remaining - hold_steps, 1)
-        hold_sched = ConstantLR(optimizer, factor=1.0, total_iters=hold_steps)
-        decay_sched = CosineAnnealingLR(optimizer, T_max=decay_steps, eta_min=1e-6)
-        scheduler = SequentialLR(
-            optimizer,
-            [warmup, hold_sched, decay_sched],
-            milestones=[args.warmup_steps, args.warmup_steps + hold_steps],
-        )
-    elif args.lr_scheduler == "linear":
-        main_sched = LinearLR(optimizer, start_factor=1.0, end_factor=0.01, total_iters=max(remaining, 1))
-        scheduler = SequentialLR(optimizer, [warmup, main_sched], milestones=[args.warmup_steps])
-    else:
-        main_sched = ConstantLR(optimizer, factor=1.0, total_iters=max(remaining, 1))
-        scheduler = SequentialLR(optimizer, [warmup, main_sched], milestones=[args.warmup_steps])
+    scheduler = learning_rate_schedule(optimizer, args)
 
     # Prepare with Accelerate — but NOT the scheduler. AcceleratedScheduler
     # calls the underlying scheduler.step() `num_processes` times per sync,
@@ -762,7 +786,7 @@ def main():
             # loss_mask: 1 for real target tokens, 0 for padding and ref tokens
             loss_mask = torch.zeros(B, tgt_T, device=device)
             for b_idx in range(B):
-                real_len = min(tgt_lengths[b_idx].item(), tgt_T)
+                real_len = min(pad_frames + tgt_lengths[b_idx].item(), tgt_T)
                 loss_mask[b_idx, :real_len] = 1.0
 
             # ── Step 6: Prepare text context ──
@@ -786,7 +810,7 @@ def main():
 
             # ── Step 8: Forward pass ──
             perturbations = BatchedPerturbationConfig.empty(B)
-            with torch.autocast(device_type="cuda", dtype=dtype):
+            with accelerator.autocast():
                 _, velocity_pred = model(video=None, audio=audio_mod, perturbations=perturbations)
 
             # ── Step 9: Compute loss (IC-LoRA pattern) ──
@@ -802,6 +826,8 @@ def main():
             per_token_mse = (pred_tgt - target_velocity).pow(2).mean(dim=-1)  # [B, tgt_T]
             loss = per_token_mse.mul(loss_mask).div(loss_mask.mean().clamp(min=1e-6)).mean()
 
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite audio loss")
             accelerator.backward(loss)
 
             if accelerator.sync_gradients and args.max_grad_norm > 0:
@@ -861,8 +887,7 @@ def main():
             if args.val_config:
                 logging.info(f"Running validation at step {global_step}...")
                 model.eval()
-                run_validation(save_path, args.val_config, args.output_dir, global_step,
-                               lora_rank=args.lora_rank)
+                run_validation(save_path, args, global_step)
                 model.train()
 
     # Final save
@@ -872,8 +897,9 @@ def main():
         adapter = os.path.join(args.output_dir, "adapter_model.safetensors")
         global_step = step + args.resume_step_offset
         save_path = os.path.join(args.output_dir, f"lora_step_{global_step:05d}.safetensors")
-        if os.path.exists(adapter):
-            shutil.copy(adapter, save_path)
+        shutil.copy(adapter, save_path)
+        if args.val_config and step % args.save_every:
+            run_validation(save_path, args, global_step)
         logging.info(f"Training complete! {step} steps in {time.time()-t0:.0f}s")
         logging.info(f"Best loss: {best_loss:.4f} at step {best_step}")
 

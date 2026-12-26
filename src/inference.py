@@ -27,7 +27,6 @@ import argparse
 import json
 import logging
 import os
-import re
 import struct
 import sys
 import time
@@ -114,6 +113,7 @@ def parse_args():
                    help="Disable the bitsandbytes path (use only if --gemma-root "
                         "points at an unquantized Gemma checkpoint).")
     p.add_argument("--lora", default=None, help="Path to trained IC-LoRA .safetensors (audio-only)")
+    p.add_argument("--lora-alpha", type=int, default=None)
     p.add_argument("--lora-rank", type=int, default=128, help="LoRA rank (must match training)")
     p.add_argument("--id-guidance-scale", type=float, default=3.0, help="Identity guidance scale (0=disabled)")
     p.add_argument("--seed", type=int, default=42)
@@ -149,6 +149,8 @@ def parse_args():
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     args = parse_args()
+    if args.lora is not None and not Path(args.lora).is_file():
+        raise FileNotFoundError(args.lora)
     t0 = time.time()
 
     # ---- Imports (deferred to avoid startup cost when checking --help) ----
@@ -160,16 +162,10 @@ def main():
     from ltx_core.components.noisers import GaussianNoiser
     from ltx_core.components.patchifiers import AudioPatchifier
     from ltx_core.components.schedulers import LTX2Scheduler
-    from ltx_core.loader.registry import DummyRegistry
-    from ltx_core.loader.sd_ops import SDOps
-    from ltx_core.loader.single_gpu_model_builder import SingleGPUModelBuilder as Builder
     from ltx_core.model.audio_vae import encode_audio as vae_encode_audio
-    from ltx_core.model.model_protocol import ModelConfigurator
-    from ltx_core.model.transformer.attention import AttentionFunction
-    from ltx_core.model.transformer.model import LTXModel, LTXModelType, X0Model
-    from ltx_core.model.transformer.rope import LTXRopeType
+    from ltx_core.model.transformer.model import X0Model
     from ltx_core.tools import AudioLatentTools
-    from ltx_core.types import Audio, AudioLatentShape, LatentState, VideoPixelShape
+    from ltx_core.types import Audio, AudioLatentShape, VideoPixelShape
     from ltx_pipelines.utils.blocks import AudioConditioner, AudioDecoder, PromptEncoder
     from ltx_pipelines.utils.constants import DISTILLED_SIGMA_VALUES
     from ltx_pipelines.utils.denoisers import GuidedDenoiser, SimpleDenoiser
@@ -182,7 +178,15 @@ def main():
     patchifier = AudioPatchifier(patch_size=1)
 
     # ---- Detect model type and set defaults ----
-    model_type = detect_model_type(args.full_checkpoint)
+    dramabox = Path(args.checkpoint).name.startswith("dramabox-dit-")
+    model_type = "dev" if dramabox else detect_model_type(args.full_checkpoint)
+    if dramabox:
+        if args.cfg_scale is None:
+            args.cfg_scale = 2.5
+        if args.stg_scale is None:
+            args.stg_scale = 1.5
+        if args.modality_scale is None:
+            args.modality_scale = 1.0
     logging.info(f"Detected model type: {model_type}")
 
     is_distilled = model_type == "distilled"
@@ -261,7 +265,7 @@ def main():
         voice = Audio(waveform=w, sampling_rate=voice.sampling_rate)
 
         logging.info("Encoding voice through Audio VAE...")
-        ac = AudioConditioner(checkpoint_path=args.full_checkpoint, dtype=dtype, device=device)
+        ac = AudioConditioner(checkpoint_path=args.full_checkpoint, dtype=torch.float32 if device.type == "cpu" else dtype, device=device)
         ref_latent = ac(lambda enc: vae_encode_audio(voice, enc, None))
         del ac
         torch.cuda.empty_cache()
@@ -287,7 +291,7 @@ def main():
     use_cfg = args.cfg_scale > 1.0
     logging.info("Encoding prompt...")
     pe = PromptEncoder(checkpoint_path=args.full_checkpoint, gemma_root=args.gemma_root, dtype=dtype, device=device,
-                       use_bnb_4bit=args.bnb_4bit, warm=True)
+                       use_bnb_4bit=args.bnb_4bit, warm=True, audio_only=True)
     prompts_to_encode = [args.prompt]
     if use_cfg:
         prompts_to_encode.append(args.negative_prompt)
@@ -295,115 +299,20 @@ def main():
     a_ctx = ctx[0].audio_encoding
     a_ctx_neg = ctx[1].audio_encoding if use_cfg else None
     del pe
+    import gc
+    gc.collect()
     torch.cuda.empty_cache()
     logging.info(f"Prompt encoded: a_ctx={a_ctx.shape}" + (f", a_ctx_neg={a_ctx_neg.shape}" if a_ctx_neg is not None else ""))
 
     # ---- Build audio-only model ----
     logging.info("Building audio-only model...")
-    audio_only_sd_ops = SDOps("AO").with_matching(prefix="model.diffusion_model.").with_replacement(
-        "model.diffusion_model.", ""
-    )
-
-    class AudioOnlyConfigurator(ModelConfigurator[LTXModel]):
-        @classmethod
-        def from_config(cls, config):
-            t = config.get("transformer", {})
-            cp = None
-            if not t.get("caption_proj_before_connector", False):
-                from ltx_core.model.transformer.text_projection import create_caption_projection
-
-                with torch.device("meta"):
-                    cp = create_caption_projection(t, audio=True)
-            return LTXModel(
-                model_type=LTXModelType.AudioOnly,
-                audio_num_attention_heads=t.get("audio_num_attention_heads", 32),
-                audio_attention_head_dim=t.get("audio_attention_head_dim", 64),
-                audio_in_channels=t.get("audio_in_channels", 128),
-                audio_out_channels=t.get("audio_out_channels", 128),
-                num_layers=t.get("num_layers", 48),
-                audio_cross_attention_dim=t.get("audio_cross_attention_dim", 2048),
-                norm_eps=t.get("norm_eps", 1e-6),
-                attention_type=AttentionFunction(t.get("attention_type", "default")),
-                positional_embedding_theta=10000.0,
-                audio_positional_embedding_max_pos=[20.0],
-                timestep_scale_multiplier=t.get("timestep_scale_multiplier", 1000),
-                use_middle_indices_grid=t.get("use_middle_indices_grid", True),
-                rope_type=LTXRopeType(t.get("rope_type", "interleaved")),
-                double_precision_rope=t.get("frequencies_precision", False) == "float64",
-                apply_gated_attention=t.get("apply_gated_attention", False),
-                audio_caption_projection=cp,
-                cross_attention_adaln=t.get("cross_attention_adaln", False),
-            )
-
-    builder = Builder(
-        model_path=args.checkpoint,
-        model_class_configurator=AudioOnlyConfigurator,
-        model_sd_ops=audio_only_sd_ops,
-        registry=DummyRegistry(),
-    )
-    velocity_model = builder.build(device=device, dtype=dtype).to(device).eval()
+    from train import build_audio_only_model
+    velocity_model = build_audio_only_model(args.checkpoint, device, dtype).eval()
 
     # ---- Load LoRA weights (if provided) ----
-    if args.lora and os.path.exists(args.lora):
-        from peft import LoraConfig, get_peft_model
-        from safetensors.torch import load_file as st_load
-
-        logging.info(f"Loading LoRA: {args.lora}")
-        lora_sd = st_load(args.lora)
-
-        is_peft_format = any("base_model.model." in k for k in lora_sd.keys())
-        is_original_idlora = any("diffusion_model." in k for k in lora_sd.keys())
-
-        lora_config = LoraConfig(
-            r=args.lora_rank,
-            lora_alpha=args.lora_rank,
-            lora_dropout=0.0,
-            bias="none",
-            target_modules=[
-                "audio_attn1.to_k",
-                "audio_attn1.to_q",
-                "audio_attn1.to_v",
-                "audio_attn1.to_out.0",
-                "audio_attn2.to_k",
-                "audio_attn2.to_q",
-                "audio_attn2.to_v",
-                "audio_attn2.to_out.0",
-                "audio_ff.net.0.proj",
-                "audio_ff.net.2",
-            ],
-        )
-        velocity_model = get_peft_model(velocity_model, lora_config)
-
-        if is_peft_format:
-            mapped_sd = {}
-            for k, v in lora_sd.items():
-                new_key = k
-                if ".lora_A.weight" in k and ".lora_A.default.weight" not in k:
-                    new_key = k.replace(".lora_A.weight", ".lora_A.default.weight")
-                if ".lora_B.weight" in k and ".lora_B.default.weight" not in k:
-                    new_key = k.replace(".lora_B.weight", ".lora_B.default.weight")
-                mapped_sd[new_key] = v
-            missing, unexpected = velocity_model.load_state_dict(mapped_sd, strict=False)
-            loaded = len(mapped_sd) - len(unexpected)
-            logging.info(f"Loaded {loaded} LoRA weights (peft format)")
-        elif is_original_idlora:
-            audio_keys = {
-                k: v
-                for k, v in lora_sd.items()
-                if "audio_attn1" in k or "audio_attn2" in k or "audio_ff" in k
-            }
-            mapped_sd = {}
-            for k, v in audio_keys.items():
-                new_key = k.replace("diffusion_model.", "base_model.model.")
-                new_key = new_key.replace(".lora_A.weight", ".lora_A.default.weight")
-                new_key = new_key.replace(".lora_B.weight", ".lora_B.default.weight")
-                mapped_sd[new_key] = v
-            missing, unexpected = velocity_model.load_state_dict(mapped_sd, strict=False)
-            loaded = len(mapped_sd) - len(unexpected)
-            logging.info(f"Loaded {loaded} LoRA weights (original ID-LoRA)")
-
-        velocity_model = velocity_model.merge_and_unload()
-        logging.info("Merged LoRA into model")
+    if args.lora:
+        from adapter import attach_adapter
+        velocity_model = attach_adapter(velocity_model, args.lora, args.lora_rank, args.lora_alpha)
 
     logging.info(f"Model: {sum(p.numel() for p in velocity_model.parameters()) / 1e9:.1f}B params")
 
@@ -496,8 +405,9 @@ def main():
 
     # ---- Decode audio ----
     logging.info("Decoding audio...")
-    ad = AudioDecoder(checkpoint_path=args.full_checkpoint, dtype=dtype, device=device)
-    decoded = ad(latent_in)
+    decoder_dtype = torch.float32 if device.type == "cpu" else dtype
+    ad = AudioDecoder(checkpoint_path=args.full_checkpoint, dtype=decoder_dtype, device=device)
+    decoded = ad(latent_in.to(decoder_dtype))
     del ad
     torch.cuda.empty_cache()
 
@@ -530,6 +440,8 @@ def main():
             logging.warning(f"Perth watermark skipped ({e})")
 
     os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
+    from audio_checks import validate_waveform
+    validate_waveform(wav_cpu, sr)
     torchaudio.save(args.output, wav_cpu, sr)
 
     elapsed = time.time() - t0

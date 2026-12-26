@@ -182,6 +182,8 @@ Both forms are supported — with or without the prompt wrapper. Without the wra
 {"audio_filepath": "wavs/spk02_001.flac", "text": "An exhausted father sighs, \"Sweetie, daddy is asking very nicely.\"", "duration": 4.7}
 ```
 
+For multiple speakers include a stable `"speaker"` string on every JSONL row. Rows without it and all TSV rows are grouped as a single speaker. Keep at least two distinct clips per speaker after filtering. Missing durations are read from audio metadata. Preprocessing writes `index.txt` using the filtered sample IDs before sharding. Use a new output directory for each changed dataset. Only train with permission from the speakers.
+
 Fields: `audio_filepath` (or `audio_path`) is required, `text` (or `transcript`) is required, `duration` is optional.
 
 **Format B — `tsv`** — simplest, one line per sample:
@@ -211,7 +213,7 @@ spk01_001~spk01~en~93000~3875~_~Hello, how are you today?
 python src/preprocess.py \
   --dataset-type manifest \
   --index your_data.jsonl \
-  --audio-dir /path/to/wavs \
+  --audio-dir /path/to/parent-of-wavs \
   --output-dir /path/to/preprocessed/ \
   --checkpoint /path/to/dramabox-audio-components.safetensors \
   --gemma-root /path/to/gemma-3-12b-it-bnb-4bit/ \
@@ -222,10 +224,37 @@ Output layout (training-ready `.pt` files):
 
 ```
 preprocessed/
+├── index.txt                     # Speaker IDs matched to the filtered samples
 ├── audio_latents/sample_*.pt     # Audio VAE-encoded latents
 ├── conditions/sample_*.pt        # Gemma text embeddings
 └── latents/sample_*.pt           # Dummy video latents (placeholder)
 ```
+
+### CPU smoke test on Apple Silicon
+
+Use Python 3.11 with `pip install -r requirements-cpu.txt`. The CPU encoder reads the two packed safetensors shards from [mlx-community/gemma-3-12b-it-4bit](https://huggingface.co/mlx-community/gemma-3-12b-it-4bit), with its config and tokenizer files. It unpacks one projection at a time. CUDA uses the bitsandbytes Gemma checkpoint above. Keep the same text encoder for preprocessing and inference.
+
+Put the English JSONL and WAVs under `data/`. Set `WEIGHTS` to the folder with the two DramaBox safetensors files, and `GEMMA_DIR` to the local encoder folder. Use a fresh run directory for each corpus. The following short run checks the data and checkpoint path. Assess voice similarity separately on more held-out sentences before using a variant.
+
+```bash
+export OMP_NUM_THREADS=4
+python src/preprocess.py --dataset-type manifest --index data/train.jsonl --audio-dir data \
+  --output-dir run/encoded --checkpoint "$WEIGHTS/dramabox-audio-components.safetensors" \
+  --gemma-root "$GEMMA_DIR"
+python src/train.py --data-dir run/encoded --speaker-index run/encoded/index.txt \
+  --checkpoint "$WEIGHTS/dramabox-dit-v1.safetensors" \
+  --full-checkpoint "$WEIGHTS/dramabox-audio-components.safetensors" \
+  --output-dir run/adapter --steps 3 --warmup-steps 0 --log-every 1 \
+  --batch-size 1 --grad-accum 1 --lora-rank 4 --lora-alpha 4
+python src/inference.py --checkpoint "$WEIGHTS/dramabox-dit-v1.safetensors" \
+  --full-checkpoint "$WEIGHTS/dramabox-audio-components.safetensors" --gemma-root "$GEMMA_DIR" \
+  --lora run/adapter/lora_step_00003.safetensors --lora-rank 4 --lora-alpha 4 \
+  --voice-sample data/a.wav --ref-duration 2.6 --steps 18 --gen-duration 3.4 \
+  --prompt 'A woman speaks clearly, "The sun is shining through the kitchen window."' \
+  --output run/preview.wav
+```
+
+Set the reference path and duration to your own recording. Use a new prompt and adjust the generation duration for its length. The CLI rejects non-finite, silent, very short and heavily clipped output. Listen to the preview and compare a transcription with the intended dialogue to check intelligibility.
 
 ### 3. Train
 
@@ -238,13 +267,16 @@ accelerate launch src/train.py \
 
 The trainer attaches a fresh LoRA to the audio branch on top of the DramaBox checkpoint. LoRA targets: `audio_attn1.{to_q,to_k,to_v,to_out.0}` + `audio_ff.{net.0.proj,net.2}` × 48 transformer blocks (288 LoRA pairs total). Default rank 128 / alpha 128 / dropout 0.1, cosine LR schedule from 1e-4 with 500-step warmup over 10k steps.
 
-To monitor training, set `val_config: configs/val_config.example.yaml` in your training YAML — `src/validate.py` is then spawned at every save step to generate one wav per speaker entry, so you can A/B listen during the run.
+To monitor training, set `gemma_root` to the same encoder directory and `val_config: configs/val_config.example.yaml` in your training YAML — `src/validate.py` is then spawned at every save step to generate one wav per speaker entry, so you can A/B listen during the run.
 
 ### Inference with your trained LoRA
 
 ```bash
 python src/inference.py \
-  --lora /path/to/your/lora_step_5000.safetensors \
+  --checkpoint "$WEIGHTS/dramabox-dit-v1.safetensors" \
+  --full-checkpoint "$WEIGHTS/dramabox-audio-components.safetensors" \
+  --gemma-root "$GEMMA_DIR" --lora-rank 128 --lora-alpha 128 \
+  --lora /path/to/your/lora_step_05000.safetensors \
   --voice-sample reference.wav \
   --prompt 'A woman speaks warmly, "..."' \
   --output output.wav

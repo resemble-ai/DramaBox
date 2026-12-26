@@ -36,7 +36,8 @@ def get_device() -> torch.device:
 def cleanup_memory() -> None:
     gc.collect()
     torch.cuda.empty_cache()
-    torch.cuda.synchronize()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
 
 
 def _conform_latent_length(latent: torch.Tensor, expected_frames_count: int) -> torch.Tensor:

@@ -39,6 +39,9 @@ def parse_args():
     p.add_argument("--output-dir", required=True)
     p.add_argument("--lora", default=None)
     p.add_argument("--lora-rank", type=int, default=128)
+    p.add_argument("--checkpoint", help="Separate DramaBox DiT checkpoint")
+    p.add_argument("--lora-alpha", type=int)
+    p.add_argument("--no-bnb-4bit", action="store_true")
     p.add_argument("--full-checkpoint", default=DEV_FULL_CKPT)
     p.add_argument("--gemma-root", default=GEMMA_ROOT)
     p.add_argument("--cfg-scale", type=float, default=2.5)
@@ -69,7 +72,7 @@ def estimate_speech_duration(prompt: str, speed: float = 1.0) -> float:
 
 class WarmValidator:
     def __init__(self, full_checkpoint, gemma_root, lora_path=None, lora_rank=128,
-                 device="cuda", dtype=torch.bfloat16):
+                 device="cuda", dtype=torch.bfloat16, checkpoint=None, lora_alpha=None, bnb_4bit=True):
         from audio_conditioning import AudioConditionByReferenceLatent  # noqa: F401 (imported by inference.py)
         from ltx_core.components.patchifiers import AudioPatchifier
         from ltx_pipelines.utils.blocks import PromptEncoder, AudioConditioner, AudioDecoder
@@ -84,7 +87,7 @@ class WarmValidator:
         t0 = time.time()
         self.prompt_encoder = PromptEncoder(
             checkpoint_path=full_checkpoint, gemma_root=gemma_root,
-            dtype=dtype, device=self.device, warm=True, audio_only=True,
+            dtype=dtype, device=self.device, warm=True, audio_only=True, use_bnb_4bit=bnb_4bit,
         )
         logging.info(f"  PromptEncoder ready in {time.time()-t0:.1f}s")
 
@@ -104,107 +107,17 @@ class WarmValidator:
 
         logging.info("Building velocity model (audio-only from base dev)...")
         t0 = time.time()
-        self.velocity_model = self._build_velocity_model(full_checkpoint, lora_path, lora_rank)
+        self.velocity_model = self._build_velocity_model(checkpoint or full_checkpoint, lora_path, lora_rank, lora_alpha)
         logging.info(f"  Velocity model ready in {time.time()-t0:.1f}s "
                      f"({sum(p.numel() for p in self.velocity_model.parameters()) / 1e9:.1f}B params)")
 
-    def _build_velocity_model(self, checkpoint_path, lora_path, lora_rank):
-        from ltx_core.loader.registry import DummyRegistry
-        from ltx_core.loader.sd_ops import SDOps
-        from ltx_core.loader.single_gpu_model_builder import SingleGPUModelBuilder as Builder
-        from ltx_core.model.model_protocol import ModelConfigurator
-        from ltx_core.model.transformer.attention import AttentionFunction
-        from ltx_core.model.transformer.model import LTXModel, LTXModelType
-        from ltx_core.model.transformer.rope import LTXRopeType
-
-        sd_ops = (
-            SDOps("AO")
-            .with_matching(prefix="model.diffusion_model.")
-            .with_replacement("model.diffusion_model.", "")
-        )
-
-        class Cfg(ModelConfigurator[LTXModel]):
-            @classmethod
-            def from_config(cls, config):
-                t = config.get("transformer", {})
-                cp = None
-                if not t.get("caption_proj_before_connector", False):
-                    from ltx_core.model.transformer.text_projection import create_caption_projection
-                    with torch.device("meta"):
-                        cp = create_caption_projection(t, audio=True)
-                return LTXModel(
-                    model_type=LTXModelType.AudioOnly,
-                    audio_num_attention_heads=t.get("audio_num_attention_heads", 32),
-                    audio_attention_head_dim=t.get("audio_attention_head_dim", 64),
-                    audio_in_channels=t.get("audio_in_channels", 128),
-                    audio_out_channels=t.get("audio_out_channels", 128),
-                    num_layers=t.get("num_layers", 48),
-                    audio_cross_attention_dim=t.get("audio_cross_attention_dim", 2048),
-                    norm_eps=t.get("norm_eps", 1e-6),
-                    attention_type=AttentionFunction(t.get("attention_type", "default")),
-                    positional_embedding_theta=10000.0,
-                    audio_positional_embedding_max_pos=[20.0],
-                    timestep_scale_multiplier=t.get("timestep_scale_multiplier", 1000),
-                    use_middle_indices_grid=t.get("use_middle_indices_grid", True),
-                    rope_type=LTXRopeType(t.get("rope_type", "interleaved")),
-                    double_precision_rope=t.get("frequencies_precision", False) == "float64",
-                    apply_gated_attention=t.get("apply_gated_attention", False),
-                    audio_caption_projection=cp,
-                    cross_attention_adaln=t.get("cross_attention_adaln", False),
-                )
-
-        builder = Builder(
-            model_path=checkpoint_path, model_class_configurator=Cfg,
-            model_sd_ops=sd_ops, registry=DummyRegistry(),
-        )
-        velocity = builder.build(device=self.device, dtype=self.dtype).to(self.device).eval()
-
-        if lora_path and os.path.exists(lora_path):
-            from peft import LoraConfig, get_peft_model
-            from safetensors.torch import load_file as st_load
-            logging.info(f"Attaching LoRA: {lora_path}")
-            lora_sd = st_load(lora_path)
-            is_peft = any("base_model.model." in k for k in lora_sd.keys())
-            is_iclora = any("diffusion_model." in k for k in lora_sd.keys())
-            cfg = LoraConfig(
-                r=lora_rank, lora_alpha=lora_rank, lora_dropout=0.0, bias="none",
-                target_modules=[
-                    "audio_attn1.to_k", "audio_attn1.to_q",
-                    "audio_attn1.to_v", "audio_attn1.to_out.0",
-                    "audio_attn2.to_k", "audio_attn2.to_q",
-                    "audio_attn2.to_v", "audio_attn2.to_out.0",
-                    "audio_ff.net.0.proj", "audio_ff.net.2",
-                ],
-            )
-            velocity = get_peft_model(velocity, cfg)
-
-            if is_peft:
-                mapped = {}
-                for k, v in lora_sd.items():
-                    nk = k
-                    if ".lora_A.weight" in k and ".lora_A.default.weight" not in k:
-                        nk = k.replace(".lora_A.weight", ".lora_A.default.weight")
-                    if ".lora_B.weight" in k and ".lora_B.default.weight" not in k:
-                        nk = k.replace(".lora_B.weight", ".lora_B.default.weight")
-                    mapped[nk] = v
-                _, unexpected = velocity.load_state_dict(mapped, strict=False)
-                logging.info(f"  Loaded {len(mapped) - len(unexpected)} LoRA weights (peft)")
-            elif is_iclora:
-                audio_keys = {k: v for k, v in lora_sd.items()
-                              if "audio_attn1" in k or "audio_attn2" in k or "audio_ff" in k}
-                mapped = {}
-                for k, v in audio_keys.items():
-                    nk = k.replace("diffusion_model.", "base_model.model.")
-                    nk = nk.replace(".lora_A.weight", ".lora_A.default.weight")
-                    nk = nk.replace(".lora_B.weight", ".lora_B.default.weight")
-                    mapped[nk] = v
-                _, unexpected = velocity.load_state_dict(mapped, strict=False)
-                logging.info(f"  Loaded {len(mapped) - len(unexpected)} LoRA weights (iclora)")
-
-            velocity = velocity.merge_and_unload()
-            logging.info("  Merged LoRA into base weights")
-
-        return velocity
+    def _build_velocity_model(self, checkpoint_path, lora_path, lora_rank, lora_alpha):
+        from train import build_audio_only_model
+        from adapter import attach_adapter
+        model = build_audio_only_model(checkpoint_path, self.device, self.dtype).eval()
+        if lora_path:
+            model = attach_adapter(model, lora_path, lora_rank, lora_alpha)
+        return model
 
     @torch.inference_mode()
     def generate(self, prompt, output_path, voice_ref=None, args=None):
@@ -219,7 +132,6 @@ class WarmValidator:
         from ltx_core.tools import AudioLatentTools
         from ltx_core.types import Audio, AudioLatentShape, VideoPixelShape
         from ltx_pipelines.utils.denoisers import GuidedDenoiser, SimpleDenoiser
-        from ltx_pipelines.utils.gpu_model import gpu_model
         from ltx_pipelines.utils.media_io import decode_audio_from_file
         from ltx_pipelines.utils.samplers import euler_denoising_loop
 
@@ -236,29 +148,30 @@ class WarmValidator:
         state = audio_tools.create_initial_state(self.device, self.dtype)
 
         # ---- Voice reference ----
-        if voice_ref and os.path.exists(voice_ref):
+        if voice_ref:
             voice = decode_audio_from_file(voice_ref, self.device, 0.0, 10.0)
-            if voice is not None:
-                w = voice.waveform
-                if w.dim() == 2:
-                    if w.shape[0] == 1:
-                        w = w.repeat(2, 1)
-                    w = w.unsqueeze(0)
-                elif w.dim() == 3 and w.shape[1] == 1:
-                    w = w.repeat(1, 2, 1)
-                target_samples = int(10.0 * voice.sampling_rate)
-                if w.shape[-1] < target_samples:
-                    w = w.repeat(1, 1, (target_samples // w.shape[-1]) + 1)
-                w = w[..., :target_samples]
-                peak = w.abs().max()
-                if peak > 0:
-                    w = w * (10 ** (-4.0 / 20) / peak)
-                voice = Audio(waveform=w, sampling_rate=voice.sampling_rate)
-                ref_latent = self.audio_conditioner(lambda enc: vae_encode_audio(voice, enc, None))
-                cond = AudioConditionByReferenceLatent(
-                    latent=ref_latent.to(self.device, self.dtype), strength=1.0,
-                )
-                state = cond.apply_to(latent_state=state, latent_tools=audio_tools)
+            if voice is None:
+                raise ValueError(f"Invalid voice reference: {voice_ref}")
+            w = voice.waveform
+            if w.dim() == 2:
+                if w.shape[0] == 1:
+                    w = w.repeat(2, 1)
+                w = w.unsqueeze(0)
+            elif w.dim() == 3 and w.shape[1] == 1:
+                w = w.repeat(1, 2, 1)
+            target_samples = int(10.0 * voice.sampling_rate)
+            if w.shape[-1] < target_samples:
+                w = w.repeat(1, 1, (target_samples // w.shape[-1]) + 1)
+            w = w[..., :target_samples]
+            peak = w.abs().max()
+            if peak > 0:
+                w = w * (10 ** (-4.0 / 20) / peak)
+            voice = Audio(waveform=w, sampling_rate=voice.sampling_rate)
+            ref_latent = self.audio_conditioner(lambda enc: vae_encode_audio(voice, enc, None))
+            cond = AudioConditionByReferenceLatent(
+                latent=ref_latent.to(self.device, self.dtype), strength=1.0,
+            )
+            state = cond.apply_to(latent_state=state, latent_tools=audio_tools)
 
         # ---- Noise ----
         gen = torch.Generator(device=self.device).manual_seed(args.seed)
@@ -313,6 +226,8 @@ class WarmValidator:
         if wav.dim() == 1:
             wav = wav.unsqueeze(0)
         os.makedirs(os.path.dirname(output_path) or ".", exist_ok=True)
+        from audio_checks import validate_waveform
+        validate_waveform(wav, decoded.sampling_rate)
         torchaudio.save(output_path, wav.float().cpu(), decoded.sampling_rate)
         logging.info(f"  -> {output_path} ({wav.shape[-1]/decoded.sampling_rate:.1f}s, "
                      f"{time.time()-t_total:.1f}s)")
@@ -329,6 +244,9 @@ def main():
     # Build validator once (models warm for all entries).
     validator = WarmValidator(
         full_checkpoint=args.full_checkpoint,
+        checkpoint=args.checkpoint,
+        lora_alpha=args.lora_alpha,
+        bnb_4bit=not args.no_bnb_4bit,
         gemma_root=args.gemma_root,
         lora_path=args.lora,
         lora_rank=args.lora_rank,
@@ -357,6 +275,9 @@ def main():
 
     logging.info(f"Validation done: ok={n_ok} fail={n_fail} in {(time.time()-t0)/60:.1f}min "
                  f"at {args.output_dir}")
+
+    if n_fail or not n_ok:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
